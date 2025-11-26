@@ -1,0 +1,390 @@
+import React, { useRef, useState, useEffect } from 'react';
+
+// Simple single-file React image editor
+// Features included:
+// - Load image from file / URL
+// - Brush blur by dragging (mouse & touch)
+// - Adjustable brush size & blur radius
+// - Undo stack
+// - Dark mode
+// - Multilingual (AR / EN / FR) with RTL support for Arabic
+
+const STRINGS = {
+  en: {
+    title: 'Image Editor',
+    loadImage: 'Load Image',
+    orPasteUrl: 'Or paste image URL',
+    brushSize: 'Brush size',
+    blurRadius: 'Blur radius',
+    undo: 'Undo',
+    download: 'Download',
+    clear: 'Clear Blurs',
+    darkMode: 'Dark mode',
+    language: 'Language',
+    help: 'Drag / touch to blur an area. Use undo if you make a mistake.'
+  },
+  ar: {
+    title: 'محرر الصور',
+    loadImage: 'تحميل صورة',
+    orPasteUrl: 'أو ألصق رابط الصورة',
+    brushSize: 'حجم الفرشاة',
+    blurRadius: 'شدة التضبيب',
+    undo: 'تراجع',
+    download: 'تحميل',
+    clear: 'مسح التضبيش',
+    darkMode: 'الوضع الداكن',
+    language: 'اللغة',
+    help: 'اسحب/المس لتغبيش المنطقة. استعمل تراجع عند حدوث خطأ.'
+  },
+  fr: {
+    title: "Éditeur d'image",
+    loadImage: 'Charger une image',
+    orPasteUrl: "Ou collez l'URL de l'image",
+    brushSize: 'Taille du pinceau',
+    blurRadius: 'Intensité du flou',
+    undo: 'Annuler',
+    download: 'Télécharger',
+    clear: 'Effacer les flous',
+    darkMode: 'Mode sombre',
+    language: 'Langue',
+    help: 'Faites glisser / touchez pour flouter une zone. Utilisez Annuler en cas d'erreur.'
+  }
+};
+
+export default function ImageEditor() {
+  const canvasRef = useRef(null);
+  const maskRef = useRef(null); // mask canvas to mark blurred regions
+  const imgRef = useRef(null);
+  const tempBlurRef = useRef(null); // holds blurred version of original
+
+  const [lang, setLang] = useState('ar');
+  const t = STRINGS[lang];
+
+  const [dark, setDark] = useState(false);
+  const [brush, setBrush] = useState(40);
+  const [blurRadius, setBlurRadius] = useState(12);
+  const [isDrawing, setIsDrawing] = useState(false);
+  const [undoStack, setUndoStack] = useState([]);
+  const undoLimit = 20;
+
+  // Load image from file input
+  function handleFile(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    loadImage(url);
+  }
+
+  function loadImage(url) {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      imgRef.current = img;
+      initCanvases(img.width, img.height);
+      drawBase();
+      pushUndo();
+    };
+    img.onerror = () => alert('Failed to load image');
+    img.src = url;
+  }
+
+  function initCanvases(w, h) {
+    const canvas = canvasRef.current;
+    const mask = maskRef.current;
+    const temp = tempBlurRef.current;
+    [canvas, mask, temp].forEach(c => {
+      c.width = w;
+      c.height = h;
+      c.style.width = '100%';
+      c.style.height = 'auto';
+    });
+    // reset mask
+    const mctx = mask.getContext('2d');
+    mctx.clearRect(0,0,mask.width,mask.height);
+
+    // prepare blurred temp: draw original then apply blur filter when compositing
+    const tctx = temp.getContext('2d');
+    tctx.clearRect(0,0,temp.width,temp.height);
+    tctx.drawImage(imgRef.current, 0,0);
+  }
+
+  function drawBase() {
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    if (imgRef.current) {
+      ctx.drawImage(imgRef.current, 0,0);
+    }
+  }
+
+  // composite: draw original, draw blurred temp masked by mask canvas
+  function composite() {
+    if (!imgRef.current) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    const mask = maskRef.current;
+    const temp = tempBlurRef.current;
+
+    // draw original
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.drawImage(imgRef.current, 0,0);
+
+    // create blurred version on-the-fly
+    const blurred = document.createElement('canvas');
+    blurred.width = temp.width;
+    blurred.height = temp.height;
+    const bctx = blurred.getContext('2d');
+    // use canvas filter for blur (supported in modern browsers)
+    bctx.filter = `blur(${blurRadius}px)`;
+    bctx.drawImage(imgRef.current, 0,0);
+    bctx.filter = 'none';
+
+    // Use mask to composite: draw blurred where mask alpha > 0
+    // Approach: set globalCompositeOperation on blurred canvas to 'destination-in' using mask
+    const maskCtx = mask.getContext('2d');
+    const maskData = maskCtx.getImageData(0,0,mask.width,mask.height);
+    // put mask into alpha channel of a temporary canvas
+    const alphaCanvas = document.createElement('canvas');
+    alphaCanvas.width = mask.width; alphaCanvas.height = mask.height;
+    const actx = alphaCanvas.getContext('2d');
+    const imgData = actx.createImageData(mask.width, mask.height);
+    // Copy mask's red channel (mask drawn as black on white) to alpha
+    for (let i=0;i<maskData.data.length;i+=4){
+      const r = maskData.data[i];
+      // assume mask drawn as black (0) where not masked and white (255) where masked
+      // but we'll use mask's alpha (stored in maskData.data[i+3]) if present
+      const a = maskData.data[i+3];
+      imgData.data[i] = 0;
+      imgData.data[i+1] = 0;
+      imgData.data[i+2] = 0;
+      imgData.data[i+3] = a; // alpha
+    }
+    actx.putImageData(imgData, 0,0);
+
+    // Now use actx as mask: draw blurred, then use mask to keep only masked regions
+    const finalBlur = document.createElement('canvas');
+    finalBlur.width = blurred.width; finalBlur.height = blurred.height;
+    const fctx = finalBlur.getContext('2d');
+    // draw blurred
+    fctx.drawImage(blurred, 0,0);
+    // use mask: destination-in keeps pixels where mask has alpha
+    fctx.globalCompositeOperation = 'destination-in';
+    fctx.drawImage(alphaCanvas, 0,0);
+    fctx.globalCompositeOperation = 'source-over';
+
+    // draw finalBlur onto main canvas
+    ctx.drawImage(finalBlur, 0,0);
+  }
+
+  // When user draws on mask canvas, we mark regions to blur
+  function pointerDown(e) {
+    if (!imgRef.current) return;
+    setIsDrawing(true);
+    const pos = getPos(e);
+    drawDotOnMask(pos.x, pos.y);
+    composite();
+    e.preventDefault();
+  }
+
+  function pointerMove(e) {
+    if (!isDrawing) return;
+    const pos = getPos(e);
+    drawDotOnMask(pos.x, pos.y);
+    composite();
+    e.preventDefault();
+  }
+
+  function pointerUp(e) {
+    if (!isDrawing) return;
+    setIsDrawing(false);
+    pushUndo();
+    e.preventDefault();
+  }
+
+  function getPos(e) {
+    const rect = maskRef.current.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    // compute ratio because canvas might be scaled
+    const canvas = maskRef.current;
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    return {
+      x: (clientX - rect.left) * scaleX,
+      y: (clientY - rect.top) * scaleY
+    };
+  }
+
+  function drawDotOnMask(x,y){
+    const mask = maskRef.current;
+    const mctx = mask.getContext('2d');
+    mctx.fillStyle = 'rgba(0,0,0,255)'; // opaque mark
+    mctx.beginPath();
+    mctx.arc(x,y, brush, 0, Math.PI*2);
+    mctx.fill();
+    mctx.closePath();
+  }
+
+  // Undo uses dataURLs of mask canvas to restore mask state
+  function pushUndo(){
+    const mask = maskRef.current;
+    try {
+      const data = mask.toDataURL();
+      setUndoStack(prev => {
+        const next = [...prev, data];
+        if (next.length > undoLimit) next.shift();
+        return next;
+      });
+    } catch (e) {
+      // toDataURL may fail on tainted canvas if image crossOrigin not allowed
+      console.warn('Unable to push undo (possible CORS).');
+    }
+  }
+
+  function doUndo(){
+    setUndoStack(prev => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      const remainder = prev.slice(0, -1);
+      const img = new Image();
+      img.onload = () => {
+        const mask = maskRef.current;
+        const mctx = mask.getContext('2d');
+        mctx.clearRect(0,0,mask.width,mask.height);
+        mctx.drawImage(img, 0,0);
+        composite();
+      };
+      img.src = last;
+      return remainder;
+    });
+  }
+
+  function clearBlurs(){
+    const mask = maskRef.current;
+    const mctx = mask.getContext('2d');
+    mctx.clearRect(0,0,mask.width,mask.height);
+    composite();
+    pushUndo();
+  }
+
+  function downloadImage(){
+    composite();
+    const link = document.createElement('a');
+    link.download = 'edited-image.png';
+    link.href = canvasRef.current.toDataURL('image/png');
+    link.click();
+  }
+
+  useEffect(() => {
+    // composite whenever blur radius changes
+    composite();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [blurRadius]);
+
+  // Keyboard shortcuts: Ctrl+Z to undo
+  useEffect(() => {
+    function onKey(e){
+      if ((e.ctrlKey || e.metaKey) && e.key === 'z') {
+        doUndo();
+      }
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // initial blank canvases
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const mask = maskRef.current;
+    const temp = tempBlurRef.current;
+    if (!canvas || !mask || !temp) return;
+
+    canvas.width = 800; canvas.height = 600;
+    mask.width = 800; mask.height = 600;
+    temp.width = 800; temp.height = 600;
+    drawBase();
+  }, []);
+
+  // UI direction for Arabic
+  const dir = lang === 'ar' ? 'rtl' : 'ltr';
+
+  return (
+    <div className={`${dark ? 'bg-gray-900 text-white' : 'bg-gray-50 text-gray-900'} p-4 min-h-screen`} dir={dir}>
+      <div className="max-w-5xl mx-auto">
+        <header className="flex items-center justify-between gap-4 mb-4">
+          <h1 className="text-2xl font-bold">{t.title}</h1>
+
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={dark} onChange={e=>setDark(e.target.checked)} />
+              <span className="text-sm">{t.darkMode}</span>
+            </label>
+
+            <label className="text-sm">{t.language}:
+              <select value={lang} onChange={e=>setLang(e.target.value)} className="ml-2">
+                <option value="ar">العربية</option>
+                <option value="en">English</option>
+                <option value="fr">Français</option>
+              </select>
+            </label>
+          </div>
+        </header>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="md:col-span-2">
+            <div className="border rounded overflow-hidden" style={{background: dark? '#111' : '#fff'}}>
+              <div style={{position:'relative'}}>
+                <canvas ref={canvasRef} style={{display:'block', width:'100%'}} />
+                {/* mask canvas sits above and receives pointer events */}
+                <canvas ref={maskRef}
+                  style={{position:'absolute', left:0, top:0, width:'100%', height:'100%', touchAction:'none', cursor:'crosshair'}}
+                  onMouseDown={pointerDown}
+                  onMouseMove={pointerMove}
+                  onMouseUp={pointerUp}
+                  onMouseLeave={pointerUp}
+                  onTouchStart={pointerDown}
+                  onTouchMove={pointerMove}
+                  onTouchEnd={pointerUp}
+                />
+                {/* hidden temp canvas */}
+                <canvas ref={tempBlurRef} style={{display:'none'}} />
+              </div>
+            </div>
+            <p className="text-sm mt-2 opacity-70">{t.help}</p>
+          </div>
+
+          <aside className="space-y-3">
+            <div className="p-3 border rounded bg-white/5">
+              <label className="block text-sm mb-2">{t.loadImage}</label>
+              <input type="file" accept="image/*" onChange={handleFile} />
+              <div className="mt-2">
+                <input placeholder={t.orPasteUrl} onKeyDown={e => { if (e.key === 'Enter') loadImage(e.target.value); }} className="w-full p-2 rounded border" />
+                <div className="mt-1 text-xs opacity-60">URL + Enter</div>
+              </div>
+            </div>
+
+            <div className="p-3 border rounded bg-white/5">
+              <label className="block text-sm mb-2">{t.brushSize}: {brush}px</label>
+              <input type="range" min="4" max="120" value={brush} onChange={e=>setBrush(Number(e.target.value))} />
+            </div>
+
+            <div className="p-3 border rounded bg-white/5">
+              <label className="block text-sm mb-2">{t.blurRadius}: {blurRadius}px</label>
+              <input type="range" min="1" max="60" value={blurRadius} onChange={e=>setBlurRadius(Number(e.target.value))} />
+            </div>
+
+            <div className="flex gap-2">
+              <button className="px-3 py-2 rounded bg-blue-600 text-white" onClick={doUndo} disabled={undoStack.length===0}>{t.undo}</button>
+              <button className="px-3 py-2 rounded bg-green-600 text-white" onClick={downloadImage}>{t.download}</button>
+              <button className="px-3 py-2 rounded bg-red-600 text-white" onClick={clearBlurs}>{t.clear}</button>
+            </div>
+
+          </aside>
+        </div>
+
+        <footer className="mt-6 text-xs opacity-60">Built with HTML5 canvas • Supports mouse & touch • Undo limit: {undoLimit}</footer>
+      </div>
+    </div>
+  );
+}
